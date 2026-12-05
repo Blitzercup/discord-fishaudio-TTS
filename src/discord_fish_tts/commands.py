@@ -518,5 +518,3 @@ except asyncio.QueueFull:
 await message.reply("Queue is full, try again in a moment.")
 return
 await message.add_reaction("✅")
-
-*(Make sure `tts_pipeline.py` is already committed first, because `commands.py` imports `get_user_voice` and `set_user_voice` from `tts_pipeline.py`.)*
