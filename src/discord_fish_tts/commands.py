@@ -279,7 +279,7 @@ guild=True, dm_channel=True, private_channel=True,
 @myvoice_group.command(name="set", description="Set your personal Fish Audio voice ID or link.")
 @app_commands.describe(voice_id="Fish Audio voice ID or full voice URL")
 async def myvoice_set(self, interaction: discord.Interaction, voice_id: str) -> None:
-if await self._deny_if_not_allowed(interaction):
+        if await self._deny_if_not_allowed(interaction):
 return
 clean = voice_id.strip().rstrip("/").split("/")[-1]
 if not clean:
