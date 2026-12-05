@@ -23,8 +23,6 @@ RUN useradd --create-home --uid 1000 app \
     && chown -R app:app /app
 USER app
 
-VOLUME ["/app/data"]
-
 ENV DATA_DIR=/app/data
 
 CMD ["discord-fish-tts"]
