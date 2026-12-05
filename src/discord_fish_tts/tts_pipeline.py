@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import queue as _queue
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Optional
 
 import discord
@@ -21,14 +23,36 @@ log = logging.getLogger(__name__)
 QUEUE_MAXSIZE_DEFAULT = 20
 PLAY_TIMEOUT_S = 120
 FRAME_QUEUE_MAXSIZE = 200
+USER_VOICES_PATH = Path("data/user_voices.json")
+
+
+def get_user_voice(user_id: int) -> str | None:
+    if not USER_VOICES_PATH.exists():
+        return None
+    try:
+        data = json.loads(USER_VOICES_PATH.read_text(encoding="utf-8"))
+        val = data.get(str(user_id))
+        return val.strip() if isinstance(val, str) and val.strip() else None
+    except Exception:
+        return None
+
+
+def set_user_voice(user_id: int, voice_id: str | None) -> None:
+    USER_VOICES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, str] = {}
+    if USER_VOICES_PATH.exists():
+        try:
+            data = json.loads(USER_VOICES_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    if voice_id:
+        data[str(user_id)] = voice_id.strip().rstrip("/").split("/")[-1]
+    else:
+        data.pop(str(user_id), None)
+    USER_VOICES_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 async def _put_with_backpressure(q: "_queue.Queue", item: bytes) -> None:
-    """Put into a sync queue from async; if full, briefly yield and retry.
-
-    Avoids blocking the event loop on a full queue, while still applying
-    backpressure to the producer so we don't OOM if Discord stalls.
-    """
     while True:
         try:
             q.put_nowait(item)
@@ -43,6 +67,7 @@ class TTSJob:
     user_id: int
     guild_id: int
     voice_channel_id: int
+    voice_id: Optional[str] = None
 
 
 class GuildTTSPipeline:
@@ -56,8 +81,6 @@ class GuildTTSPipeline:
         queue_maxsize: int = QUEUE_MAXSIZE_DEFAULT,
     ) -> None:
         self.guild_id = guild_id
-        # Base FishConfig contains static fields (api_key, model, latency, base_url).
-        # voice_id is taken from config_store at job time for live updates.
         self._fish_cfg = fish_cfg
         self._voice_manager = voice_manager
         self._loop = loop
@@ -82,7 +105,7 @@ class GuildTTSPipeline:
             self._worker = None
 
     async def enqueue(self, job: TTSJob) -> None:
-        self._queue.put_nowait(job)  # raises asyncio.QueueFull on overflow
+        self._queue.put_nowait(job)
 
     async def skip_current(self) -> bool:
         t = self._current_task
@@ -103,7 +126,6 @@ class GuildTTSPipeline:
                 )
                 await self._current_task
             except asyncio.CancelledError:
-                # /skip path
                 pass
             except Exception:
                 log.exception("TTS job failed")
@@ -112,10 +134,6 @@ class GuildTTSPipeline:
                 self._queue.task_done()
 
     async def _play_one(self, job: TTSJob) -> None:
-        # Manual-summon model: do NOT move the bot from /say. The bot must
-        # already be present in the requested voice channel (placed there
-        # by /join). If not, fail this job loudly so the worker logs it
-        # and the user can be informed by the command layer.
         voice_client = self._voice_manager.get_voice_client_in_channel(
             job.guild_id, job.voice_channel_id
         )
@@ -124,19 +142,13 @@ class GuildTTSPipeline:
                 "bot is not in the requested voice channel; /join required"
             )
 
-        # Read voice_id at job time so /voice set takes effect for queued
-        # jobs. If voice was cleared between enqueue and now, fail.
-        voice_id = self._config_store.get_voice_id()
+        voice_id = job.voice_id or get_user_voice(job.user_id) or self._config_store.get_voice_id()
         if not voice_id:
             raise RuntimeError(
-                "no voice_id configured; owner must run /voice set <id>"
+                "no voice_id configured; run /myvoice set <id> or /voice set <id>"
             )
         fish_cfg = replace(self._fish_cfg, voice_id=voice_id)
 
-        # Thread-safe sync queue: discord.py's player thread reads from it
-        # via StreamingOpusAudioSource.read(). Using asyncio.Queue here would
-        # require asyncio.run_coroutine_threadsafe in read(), whose orphaned
-        # get() coroutines silently consume packets when read() times out.
         frame_queue: _queue.Queue[bytes | None] = _queue.Queue(
             maxsize=FRAME_QUEUE_MAXSIZE
         )
@@ -148,22 +160,16 @@ class GuildTTSPipeline:
                 async for chunk in stream_opus_ogg(job.text, fish_cfg):
                     demux.feed(chunk)
                     for pkt in demux.packets():
-                        # put() blocks if full, but in async context we need
-                        # to yield. Use put_nowait with a tiny retry loop.
                         await _put_with_backpressure(frame_queue, pkt)
                 for pkt in demux.flush():
                     await _put_with_backpressure(frame_queue, pkt)
             finally:
-                # EOF marker. Use put_nowait; if queue is full, drop (but
-                # producer already finished, so consumer will hit underrun
-                # silence and we can't help it).
                 try:
                     frame_queue.put_nowait(None)
                 except _queue.Full:
                     pass
 
         producer_task = asyncio.create_task(producer(), name="tts-producer")
-
         play_done = asyncio.Event()
 
         def after(error: Optional[Exception]) -> None:
