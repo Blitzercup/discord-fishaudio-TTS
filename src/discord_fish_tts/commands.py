@@ -257,7 +257,6 @@ class TTSCog(commands.Cog):
     async def leave(self, interaction: discord.Interaction) -> None:
         if await self._deny_if_not_allowed(interaction):
             return
-Use code with caution.
 ok = await self.voice_manager.leave(interaction.guild_id)  # type: ignore[arg-type]
 msg = "Left the voice channel." if ok else "I'm not in a voice channel here."
 await interaction.response.send_message(msg, ephemeral=True)
